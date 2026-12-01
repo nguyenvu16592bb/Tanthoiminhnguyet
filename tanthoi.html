@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Tân Thời Minh Nguyệt — Unity 3D Viewer</title>
+<link rel="stylesheet" href="tanthoi.css">
+<script type="importmap">
+{"imports":{
+  "three":"./vendor/three.module.js",
+  "three/addons/":"./vendor/addons/"
+}}
+</script>
+</head>
+<body>
+<header id="topbar">
+  <div class="title">
+    <h1>🌙 Tân Thời Minh Nguyệt</h1>
+    <p id="subtitle">Unity Asset Viewer — đang tải dữ liệu…</p>
+  </div>
+  <div class="top-actions">
+    <label class="btn" title="Chọn thư mục Texture2D đã giải nén để xem đủ texture">
+      📁 Nạp texture
+      <input type="file" id="texDir" webkitdirectory multiple hidden accept="image/png,image/jpeg">
+    </label>
+    <button class="btn" id="btnExport" disabled>⬇ Xuất GLB</button>
+    <button class="btn" id="btnHelp">?</button>
+  </div>
+</header>
+
+<div id="progress"><div id="progressBar"></div><span id="progressText">Đang tải…</span></div>
+
+<main>
+  <aside id="sidebar">
+    <div class="tabs">
+      <button data-tab="chars" class="active">Nhân vật <span class="count" id="cChars"></span></button>
+      <button data-tab="meshes">Mesh <span class="count" id="cMeshes"></span></button>
+      <button data-tab="mats">Material <span class="count" id="cMats"></span></button>
+      <button data-tab="texs">Texture <span class="count" id="cTexs"></span></button>
+      <button data-tab="anims">Animation <span class="count" id="cAnims"></span></button>
+    </div>
+    <input id="search" type="search" placeholder="🔍 Tìm tên…">
+    <div id="list"></div>
+  </aside>
+
+  <section id="stage">
+    <div id="viewport"></div>
+    <div id="toolbar">
+      <button id="tglWire" title="Hiện lưới tam giác">🔲 Wireframe</button>
+      <button id="tglDouble" class="on" title="Vẽ cả 2 mặt">⧉ 2 mặt</button>
+      <button id="tglGrid" class="on" title="Lưới mặt đất">▦ Lưới</button>
+      <button id="tglSpin" title="Tự xoay">🔄 Xoay</button>
+      <button id="tglSkel" title="Hiện/ẩn xương Bip01">🦴 Xương</button>
+      <button id="btnFit" title="Vừa khung hình">⤢ Vừa khung</button>
+    </div>
+    <div id="animbar" hidden>
+      <button id="btnPlay">▶ Phát</button>
+      <input id="animSeek" type="range" min="0" max="1000" value="0">
+      <span id="animTime">0.00s / 0.00s</span>
+      <select id="animSpeed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select>
+      <span id="animName"></span>
+    </div>
+    <div id="hud"></div>
+  </section>
+
+  <aside id="detail">
+    <h2 id="dTitle">Chưa chọn gì</h2>
+    <div id="dBody"><p>Chọn một nhân vật, mesh, material, texture hoặc animation ở cột trái để xem chi tiết và mở trong khung 3D.</p>
+    <p class="note">Dữ liệu gốc: file <b>Assetstanthoiminhnghuyet.rar</b> (55 MB, 5.694 file Unity) — Mesh <code>.asset</code>, Material <code>.mat</code>, Texture <code>.png</code>, AnimationClip <code>.anim</code> kiểu Legacy/Bip01. Không có scene <code>.unity</code>, prefab hay script C# trong file gốc.</p></div>
+  </aside>
+</main>
+
+<footer id="statusbar">Sẵn sàng.</footer>
+
+<div id="helpModal" hidden>
+  <div class="modal-card">
+    <h2>🌙 Tân Thời Minh Nguyệt — hướng dẫn</h2>
+    <ul>
+      <li><b>Nhân vật:</b> 138 bộ đủ Mesh + Material + Texture cùng tên (vd. BaiFeng). Bấm để xem model 3D.</li>
+      <li><b>Mesh:</b> 587 mesh Unity đã giải nén từ <code>.asset</code> (2 kiểu: nén PackedVector và buffer thô). Mesh không có skin/bone — là mesh tĩnh.</li>
+      <li><b>Animation:</b> 355 clip Legacy trên khung xương Bip01 (24–34 xương). Chọn clip rồi bấm ▶ để xem xương chuyển động; có thể xem cùng lúc với mesh.</li>
+      <li><b>Texture:</b> 911 PNG (35 MB) không đưa lên GitHub. Bấm <b>📁 Nạp texture</b> rồi chọn thư mục <code>Texture2D</code> trên máy/điện thoại để xem đủ màu.</li>
+      <li><b>Xuất GLB:</b> xuất model đang xem (kèm texture nếu đã nạp) ra file <code>.glb</code>. Nếu đang phát animation, GLB sẽ kèm cả skeleton + clip animation.</li>
+      <li><b>Điều khiển:</b> kéo để xoay, lăn/chụm để zoom, kéo 2 ngón để di chuyển. Nút ⤢ để vừa khung.</li>
+    </ul>
+    <p class="note">Chuyển đổi Unity → Web: tọa độ trái-tay (x, y, z) → phải-tay (x, y, −z), quaternion (−x, −y, z, w), đảo chiều tam giác. Normal được tính lại khi mesh gốc không lưu normal.</p>
+    <button class="btn" id="btnCloseHelp">Đóng</button>
+  </div>
+</div>
+
+<script type="module" src="tanthoi.js"></script>
+</body>
+</html>

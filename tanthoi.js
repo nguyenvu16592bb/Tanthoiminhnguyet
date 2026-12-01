@@ -5,6 +5,8 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+import { buildCharIndex, recognizeItem, getCharProfile, findAutoAnim, manifestHash, countCharsWithTexture } from './char-data.js';
+import { profileSectionHTML, bindProfileActions, showToast } from './char-ui.js';
 
 const $ = s => document.querySelector(s);
 const statusEl = $('#statusbar'), hudEl = $('#hud');
@@ -16,6 +18,13 @@ const setProgress = (p, t) => {
 
 // ---------- state ----------
 let manifest = null;
+let manifestHashValue = null;          // hash FNV-1a của manifest.json đang dùng
+let charIndex = null;                  // buildCharIndex(manifest)
+let assembledChar = null;              // tên nhân vật đang ghép hoàn chỉnh (nếu có)
+let currentProfileChar = null;         // nhân vật đang hiển thị hồ sơ trong #detail
+let currentDetail = null;              // {kind, obj} đang hiển thị trong #detail
+let resolveReady = null;
+const readyPromise = new Promise(r => { resolveReady = r; });
 const geoCache = new Map(), animCache = new Map();
 const texURLs = new Map();           // texture name -> objectURL
 let current = { kind: null, name: null, mesh: null, meshMeta: null, mat: null, anim: null };
@@ -130,11 +139,19 @@ async function showMesh(meshMeta) {
   mesh.position.y = -geo.boundingBox.min.y;
   modelGroup.add(mesh);
   current.mesh = mesh; current.meshMeta = meshMeta; current.mat = mat;
+  // Đang xem mesh không thuộc nhân vật đã ghép -> bỏ trạng thái ghép hoàn chỉnh.
+  if (assembledChar && charIndex) {
+    const recogMesh = recognizeItem(charIndex, 'mesh', meshMeta.name, manifest);
+    if (recogMesh.type !== 'char' || recogMesh.char !== assembledChar) assembledChar = null;
+  }
   fitCamera(mesh);
   $('#btnExport').disabled = false;
   const h = (meshMeta.aabb[1][1] * 2).toFixed(2);
+  // Nhận diện nhân vật của mesh đang xem (khớp tên/tiền tố, không đoán bừa).
+  const recog = charIndex ? recognizeItem(charIndex, 'mesh', meshMeta.name, manifest) : { type: 'none' };
+  const charLine = recog.type === 'char' ? ` · Nhân vật: ${recog.char} (đã nhận diện)` : ' · Nhân vật: chưa rõ';
   hudEl.textContent = `${meshMeta.name} · ${fmt(meshMeta.verts)} đỉnh · ${fmt(meshMeta.tris)} tam giác · cao ~${h} m` +
-    (mat && mat.tex._MainTex ? (texURLs.has(mat.tex._MainTex) ? ' · texture ✓' : ' · texture chưa nạp') : '');
+    (mat && mat.tex._MainTex ? (texURLs.has(mat.tex._MainTex) ? ' · texture ✓' : ' · texture chưa nạp') : '') + charLine;
   setStatus('Đã mở ' + meshMeta.name + ' (' + fmt(meshMeta.verts) + ' đỉnh, ' + fmt(meshMeta.tris) + ' tam giác).');
 }
 
@@ -194,7 +211,7 @@ function buildSkeleton(tracks) {
   skelGroup.add(lines);
   let dur = 0;
   for (const t of tracks) { const tl = t.times[t.times.length - 1]; if (tl > dur) dur = tl; }
-  skel = { root, bones, tracks, dur, time: 0, playing: false, speed: 1, pairs, lines };
+  skel = { root, bones, tracks, dur, time: 0, playing: false, speed: 1, pairs, lines, loopIdle: false };
   return skel;
 }
 function sampleTrack(t, time) {
@@ -250,6 +267,12 @@ async function showAnim(animMeta) {
   if (!curves.length) { setStatus('Clip ' + animMeta.name + ' không có curve xương nào.'); return; }
   buildSkeleton(curves);
   current.anim = animMeta;
+  // Đang xem clip không thuộc nhân vật đã ghép -> bỏ trạng thái ghép hoàn chỉnh
+  // (nút Xuất GLB sẽ về chế độ 1 clip như cũ).
+  if (assembledChar && charIndex) {
+    const profile = getCharProfile(manifest, charIndex, assembledChar, new Set(texURLs.keys()));
+    if (!profile || !profile.anims.some(a => a.name === animMeta.name)) assembledChar = null;
+  }
   $('#animbar').hidden = false;
   $('#animName').textContent = animMeta.name + ` · ${skel.tracks.length} curve · ${skel.bones.size} xương`;
   $('#animSeek').value = 0;
@@ -306,7 +329,7 @@ function shaderLabel(guid) {
 
 // ---------- detail panel ----------
 function kv(k, v) { return `<div class="kv"><span>${k}</span><b>${v}</b></div>`; }
-function selectChar(c) { showMesh(c); showDetail('char', c); }
+function selectChar(c) { assembleCharacter(c.name); }
 function showDetail(kind, o) {
   const T = $('#dTitle'), B = $('#dBody');
   if (kind === 'char' || kind === 'mesh') {
@@ -356,41 +379,284 @@ function showDetail(kind, o) {
       <p style="font-size:12px;line-height:1.6">${o.paths.map(p => `<code>${esc(p.split('/').pop())}</code>`).join(' · ')}</p>
       <p class="note">Bấm ▶ ở thanh animation để phát. Clip chạy trên khung xương Bip01 dựng từ curve — mesh tĩnh sẽ đứng yên bên cạnh (mesh gốc không có skin).</p>`;
   }
+  // --- hồ sơ nhân vật: tự nhận diện từ mục đang xem (tên/GUID, không đoán bừa) ---
+  currentDetail = { kind, obj: o };
+  currentProfileChar = null;
+  if (charIndex && o && typeof o.name === 'string') {
+    const recogKind = kind === 'char' ? 'char' : kind;
+    const recog = recognizeItem(charIndex, recogKind, o.name, manifest);
+    if (recog.type === 'char') {
+      currentProfileChar = recog.char;
+      const profile = getCharProfile(manifest, charIndex, recog.char, new Set(texURLs.keys()));
+      if (profile) B.innerHTML += profileSectionHTML(profile);
+    } else if (recog.type === 'group') {
+      B.innerHTML += `<h3>🎬 Clip nhóm chung</h3><p class="note">Clip này dùng chung cho nhóm <b>${esc(recog.group)}</b> — không gán cho 1 nhân vật cụ thể.</p>`;
+    } else {
+      B.innerHTML += `<p class="note">Chưa nhận diện được nhân vật cho mục này.</p>`;
+    }
+  }
+}
+
+// Vẽ lại hồ sơ nhân vật đang hiển thị (vd sau khi nạp texture, checklist ✗ → ✓).
+function refreshProfile(charName) {
+  if (!charName || currentProfileChar !== charName || !currentDetail) return;
+  showDetail(currentDetail.kind, currentDetail.obj);
+}
+
+// Dựng cây xương xuất GLB từ hợp các đường xương (full path -> node).
+// Tên node vẫn dùng boneNodeName (sanitized) như buildSkeleton.
+// Vị trí nghỉ lấy từ key position đầu tiên có được của từng xương.
+function buildExportSkeleton(paths, allCurves) {
+  const bones = new Map();
+  const usedNames = new Set();
+  const root = new THREE.Group(); root.name = 'Bip01Root';
+  for (const p of paths) {
+    const parts = p.split('/');
+    let parent = root, full = '';
+    for (const part of parts) {
+      full = full ? full + '/' + part : part;
+      if (!bones.has(full)) {
+        const o = new THREE.Object3D();
+        let nm = boneNodeName(full), k = 2;
+        while (usedNames.has(nm)) nm = boneNodeName(full) + '_' + (k++);
+        usedNames.add(nm); o.name = nm;
+        parent.add(o); bones.set(full, o);
+      }
+      parent = bones.get(full);
+    }
+  }
+  for (const curves of allCurves) {
+    for (const t of curves) {
+      if (t.t !== 'p') continue;
+      const b = bones.get(manifest.paths[t.p]); if (!b) continue;
+      if (b.position.lengthSq() === 0 && t.vals.length >= 3) {
+        b.position.set(t.vals[0], t.vals[1], t.vals[2]);
+      }
+    }
+  }
+  return { root, bones };
+}
+
+// Dựng THREE tracks cho 1 clip từ map fullPath -> node.
+function tracksForClip(bones, curves) {
+  const tracks = [];
+  let dur = 0;
+  for (const t of curves) {
+    const node = bones.get(manifest.paths[t.p]);
+    if (!node) continue;
+    const Track = t.t === 'r' ? THREE.QuaternionKeyframeTrack : THREE.VectorKeyframeTrack;
+    tracks.push(new Track(node.name + (t.t === 'r' ? '.quaternion' : t.t === 'p' ? '.position' : '.scale'), t.times, t.vals));
+    const tl = t.times[t.times.length - 1];
+    if (tl > dur) dur = tl;
+  }
+  return { tracks, dur };
 }
 
 // ---------- export GLB ----------
 async function exportGLB() {
   if (!current.mesh) return;
   setStatus('Đang xuất GLB…');
-  const scene2 = new THREE.Scene();
-  const mesh = current.mesh.clone();
-  mesh.material = current.mesh.material;
-  mesh.geometry = current.mesh.geometry;
-  scene2.add(mesh);
-  let clip = null;
-  if (skel && current.anim) {
-    const skelRoot = skel.root.clone(true);
-    scene2.add(skelRoot);
-    // dựng lại track cho node đã clone: tên node = full path
-    const tracks = [];
-    for (const t of skel.tracks) {
-      const boneName = manifest.paths[t.p];
-      const node = skelRoot.getObjectByName(boneName);
-      if (!node) continue;
-      const Track = t.t === 'r' ? THREE.QuaternionKeyframeTrack : THREE.VectorKeyframeTrack;
-      tracks.push(new Track(node.name + (t.t === 'r' ? '.quaternion' : t.t === 'p' ? '.position' : '.scale'), t.times, t.vals));
+  try {
+    const scene2 = new THREE.Scene();
+    const mesh = current.mesh.clone();
+    mesh.material = current.mesh.material;
+    mesh.geometry = current.mesh.geometry;
+    scene2.add(mesh);
+    let clips = [];
+    // Nhân vật đã ghép hoàn chỉnh -> xuất TOÀN BỘ animation của nhân vật.
+    if (assembledChar && charIndex) {
+      const profile = getCharProfile(manifest, charIndex, assembledChar, new Set(texURLs.keys()));
+      const anims = profile ? profile.anims : [];
+      if (anims.length) {
+        const allCurves = [];
+        for (const a of anims) {
+          const chunk = await loadAnimChunk(a.chunk);
+          const curves = (chunk[a.name] || []).map(c => ({
+            p: c.p, t: c.t, times: b64ToF32(c.times), vals: b64ToF32(c.vals)
+          }));
+          if (curves.length) allCurves.push({ anim: a, curves });
+        }
+        if (allCurves.length) {
+          const unionPaths = [...new Set(allCurves.flatMap(x => x.curves.map(c => manifest.paths[c.p])))].sort();
+          const exp = buildExportSkeleton(unionPaths, allCurves.map(x => x.curves));
+          scene2.add(exp.root);
+          for (const { anim, curves } of allCurves) {
+            const { tracks, dur } = tracksForClip(exp.bones, curves);
+            if (tracks.length) clips.push(new THREE.AnimationClip(anim.name, dur, tracks));
+          }
+        }
+      }
     }
-    if (tracks.length) clip = new THREE.AnimationClip(current.anim.name, skel.dur, tracks);
+    // Xem 1 animation lẻ (không ghép nhân vật) -> xuất đúng 1 clip như cũ.
+    if (!clips.length && skel && current.anim) {
+      const skelRoot = skel.root.clone(true);
+      scene2.add(skelRoot);
+      // Map đúng node đã clone: tìm node gốc theo full path trong skel.bones,
+      // rồi tìm node clone theo tên sanitized (getObjectByName không hiểu
+      // full path "Bip01/Bip01 Pelvis" — chỉ khớp tên node đã sanitize).
+      const tracks = [];
+      for (const t of skel.tracks) {
+        const boneName = manifest.paths[t.p];
+        const origNode = skel.bones.get(boneName);
+        if (!origNode) continue;
+        const node = skelRoot.getObjectByName(origNode.name);
+        if (!node) continue;
+        const Track = t.t === 'r' ? THREE.QuaternionKeyframeTrack : THREE.VectorKeyframeTrack;
+        tracks.push(new Track(node.name + (t.t === 'r' ? '.quaternion' : t.t === 'p' ? '.position' : '.scale'), t.times, t.vals));
+      }
+      if (tracks.length) clips.push(new THREE.AnimationClip(current.anim.name, skel.dur, tracks));
+    }
+    const name = current.meshMeta.name + (clips.length === 1 && current.anim ? '_' + current.anim.name : '') + '.glb';
+    new GLTFExporter().parse(scene2, glb => {
+      const blob = new Blob([glb], { type: 'model/gltf-binary' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob); a.download = name; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      if (clips.length > 1) setStatus(`Đã xuất ${name} (${(blob.size / 1024).toFixed(0)} KB) kèm skeleton + ${clips.length} animation của ${assembledChar}.`);
+      else if (clips.length === 1) setStatus(`Đã xuất ${name} (${(blob.size / 1024).toFixed(0)} KB) kèm skeleton + animation ${clips[0].name}.`);
+      else setStatus(`Đã xuất ${name} (${(blob.size / 1024).toFixed(0)} KB).`);
+    }, err => setStatus('Xuất GLB lỗi: ' + err), { binary: true, animations: clips });
+  } catch (err) {
+    setStatus('Xuất GLB lỗi: ' + err.message);
   }
-  const name = current.meshMeta.name + (clip ? '_' + current.anim.name : '') + '.glb';
-  new GLTFExporter().parse(scene2, glb => {
-    const blob = new Blob([glb], { type: 'model/gltf-binary' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob); a.download = name; a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-    setStatus(`Đã xuất ${name} (${(blob.size / 1024).toFixed(0)} KB)${clip ? ' kèm skeleton + animation ' + current.anim.name : ''}.`);
-  }, err => setStatus('Xuất GLB lỗi: ' + err), { binary: true, animations: clip ? [clip] : [] });
 }
+
+// ---------- nhận diện + auto update + ghép nhân vật ----------
+
+// Câu tóm tắt sau khi nạp texture (dùng chung cho nạp thư mục và kéo-thả).
+function textureSummaryText(result) {
+  const totalTex = manifest && manifest.counts ? manifest.counts.textures : '?';
+  if (result.matched === 0) {
+    return `Không nhận ra texture này thuộc nhân vật nào trong dữ liệu.${result.added > 0 ? ` Đã giữ ${result.added} file đã nạp.` : ''}`;
+  }
+  if (result.added === 0) {
+    return `Texture đã có sẵn — khớp ${result.matched}/${totalTex} texture — ${result.charsWithTex}/${result.totalChars} nhân vật đã đủ texture.`;
+  }
+  const already = result.already > 0 ? ` (${result.already} ảnh đã có sẵn)` : '';
+  return `Đã nạp ${result.added}/${result.total} ảnh mới${already}, khớp ${result.matched}/${totalTex} texture — ${result.charsWithTex}/${result.totalChars} nhân vật đã đủ texture.`;
+}
+
+// Nạp 1 loạt file ảnh texture: thêm vào texURLs, tự áp cho mesh đang xem
+// nếu khớp, cập nhật checklist hồ sơ đang hiển thị + danh sách.
+// Trả về { added, total, matched, charsWithTex, totalChars }.
+function applyTextureFiles(files) {
+  const list = Array.from(files || []);
+  let added = 0, already = 0, matched = 0;
+  const texNames = new Set((manifest && manifest.textures ? manifest.textures : []).map(t => t.name));
+  for (const f of list) {
+    const name = (f.name || '').replace(/\.(png|jpg|jpeg)$/i, '');
+    if (!name) continue;
+    if (texNames.has(name)) matched++;
+    if (!texURLs.has(name)) { texURLs.set(name, URL.createObjectURL(f)); added++; }
+    else already++;
+  }
+  const charsWithTex = charIndex ? countCharsWithTexture(manifest, charIndex, new Set(texURLs.keys())) : 0;
+  const totalChars = manifest && manifest.counts ? manifest.counts.characters : 0;
+  // Tự áp texture cho model đang xem (không cần bấm lại).
+  if (current.meshMeta) {
+    const mat = matOf(current.meshMeta);
+    const texName = mat && mat.tex && mat.tex._MainTex;
+    if (texName && texURLs.has(texName)) showMesh(current.meshMeta);
+  }
+  // Checklist hồ sơ tự đổi ✗ -> ✓, không cần bấm lại.
+  if (currentProfileChar) refreshProfile(currentProfileChar);
+  renderList();
+  return { added, already, total: list.length, matched, charsWithTex, totalChars };
+}
+
+// Ghép hoàn chỉnh 1 nhân vật trong 1 lần: mesh chính -> material + texture
+// (nếu đã nạp) -> skeleton Bip01 -> tự phát clip Idle riêng (hoặc clip đầu
+// của nhân vật; KHÔNG tự phát clip nhóm chung fat/nan/nv/strong).
+async function assembleCharacter(charName) {
+  if (!charIndex) { setStatus('Dữ liệu chưa tải xong, thử lại sau.'); return; }
+  const profile = getCharProfile(manifest, charIndex, charName, new Set(texURLs.keys()));
+  if (!profile) { setStatus(`Không tìm thấy nhân vật ${charName} trong dữ liệu.`); return; }
+  assembledChar = charName;
+  setStatus(`Đang ghép nhân vật ${charName}…`);
+  if (profile.mainMesh) {
+    await showMesh(profile.mainMesh);
+  } else {
+    setStatus(`Nhân vật ${charName} chưa có mesh chính.`);
+    assembledChar = null;
+    showDetail('char', profile.char);
+    return;
+  }
+  const texState = !profile.textureName ? 'không có texture trong dữ liệu'
+    : profile.textureLoaded ? 'texture ✓' : 'texture ✗ chưa nạp — bấm 📁 Nạp texture để đủ bộ';
+  let animNote = 'chưa có animation riêng';
+  const autoAnim = findAutoAnim(profile.anims);
+  if (autoAnim) {
+    await showAnim(autoAnim);
+    if (skel) {
+      // Clip Idle chạy 1 lần thì đứng yên sau 1,67 s — ghép xong phải thấy
+      // nhân vật "thở" liên tục nên cho Idle tự lặp (chỉ áp dụng cho lần
+      // phát tự động này; mở clip khác sẽ dựng lại skel mới).
+      if (/idle/i.test(autoAnim.name)) skel.loopIdle = true;
+      skel.playing = true;
+      $('#btnPlay').textContent = '⏸ Tạm dừng';
+    }
+    animNote = `đang phát ${autoAnim.name} (${profile.anims.length} clip)`;
+  }
+  showDetail('char', profile.char);
+  setStatus(`Đã ghép ${charName}: mesh ✓, material ${profile.material ? '✓' : '✗'}, ${texState}, skeleton ${profile.checklist.skeleton ? '✓' : '✗'}, ${animNote}.`);
+}
+
+// Nạp lại manifest mới từ GitHub (chỉ khi hash khác), cập nhật danh sách,
+// giữ nguyên mục đang xem nếu còn tồn tại. Không tự tải lại trang.
+async function reloadManifest() {
+  const r = await fetch('data/manifest.json?v=' + Date.now());
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const text = await r.text();
+  const data = JSON.parse(text);
+  manifest = data;
+  manifestHashValue = manifestHash(text);
+  charIndex = buildCharIndex(manifest);
+  geoCache.clear(); animCache.clear();
+  updateHeaderCounts();
+  renderList();
+  // Giữ mục đang xem nếu còn tồn tại trong dữ liệu mới (lấy lại object mới).
+  if (current.meshMeta) {
+    const fresh = manifest.meshes.find(m => m.name === current.meshMeta.name);
+    if (fresh) await showMesh(fresh);
+  }
+  if (currentProfileChar && charIndex.charByName.has(currentProfileChar)) {
+    refreshProfile(currentProfileChar);
+  }
+  if (assembledChar && !charIndex.charByName.has(assembledChar)) assembledChar = null;
+  return { changed: true, message: 'Đã có bản dữ liệu mới, đã cập nhật.' };
+}
+
+// Cập nhật số đếm trên tab + dòng mô tả (dùng chung cho boot và reloadManifest).
+function updateHeaderCounts() {
+  if (!manifest) return;
+  $('#cChars').textContent = manifest.counts.characters;
+  $('#cMeshes').textContent = manifest.counts.meshes;
+  $('#cMats').textContent = manifest.counts.materials;
+  $('#cTexs').textContent = manifest.counts.textures;
+  $('#cAnims').textContent = manifest.counts.animations;
+  $('#subtitle').textContent = `${manifest.counts.characters} nhân vật · ${manifest.counts.meshes} mesh (${fmt(manifest.counts.totalVerts)} đỉnh) · ${manifest.counts.materials} material · ${manifest.counts.textures} texture · ${manifest.counts.animations} animation — từ Assetstanthoiminhnghuyet.rar`;
+}
+
+// API cho module char-ui.js (toast, kéo-thả, nút kiểm tra bản mới).
+export const TanthoiAPI = {
+  ready: readyPromise,
+  getManifest: () => manifest,
+  getManifestHash: () => manifestHashValue,
+  getTexURLs: () => texURLs,
+  getCurrent: () => current,
+  getAssembledChar: () => assembledChar,
+  setStatus,
+  showMesh,
+  showAnim,
+  selectChar,
+  showDetail,
+  renderList,
+  assembleCharacter,
+  applyTextureFiles,
+  reloadManifest,
+  refreshProfile,
+};
+bindProfileActions($('#dBody'), TanthoiAPI);
 
 // ---------- UI wiring ----------
 document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
@@ -409,14 +675,9 @@ $('#tglSpin').onclick = e => { settings.spin = !settings.spin; e.target.classLis
 $('#tglSkel').onclick = e => { settings.skel = !settings.skel; e.target.classList.toggle('on', settings.skel); skelGroup.visible = settings.skel; };
 $('#btnFit').onclick = () => { if (current.mesh) fitCamera(current.mesh); else if (skel) fitCamera(skelGroup); };
 $('#texDir').addEventListener('change', e => {
-  let n = 0;
-  for (const f of e.target.files) {
-    const name = f.name.replace(/\.(png|jpg|jpeg)$/i, '');
-    if (!texURLs.has(name)) { texURLs.set(name, URL.createObjectURL(f)); n++; }
-  }
-  setStatus(`Đã nạp ${n} texture từ thư mục của bạn (${texURLs.size} texture sẵn dùng).`);
-  if (current.meshMeta) { const m = current.meshMeta; showMesh(m); }
-  renderList();
+  const result = applyTextureFiles(e.target.files);
+  showToast(textureSummaryText(result));
+  e.target.value = '';
 });
 $('#btnPlay').onclick = () => {
   if (!skel) return;
@@ -438,7 +699,7 @@ renderer.setAnimationLoop(() => {
   if (skel && skel.playing) {
     skel.time += dt * skel.speed;
     if (skel.time >= skel.dur) {
-      if (current.anim && current.anim.loop) skel.time %= skel.dur;
+      if (current.anim && (current.anim.loop || skel.loopIdle)) skel.time %= skel.dur;
       else { skel.time = skel.dur; skel.playing = false; $('#btnPlay').textContent = '▶ Phát'; }
     }
     applySkeleton(skel.time);
@@ -454,14 +715,16 @@ renderer.setAnimationLoop(() => {
   try {
     if (location.protocol === 'file:') setStatus('⚠️ Mở bằng file:// sẽ chặn tải dữ liệu — hãy mở qua GitHub Pages hoặc máy chủ local.');
     setProgress(0.05, 'Đang tải manifest…');
-    manifest = await fetchJSON('data/manifest.json');
+    // Tải dạng text để tính hash (phục vụ nút "Kiểm tra bản mới").
+    const mr = await fetch('data/manifest.json');
+    if (!mr.ok) throw new Error('data/manifest.json -> HTTP ' + mr.status);
+    const mtext = await mr.text();
+    manifestHashValue = manifestHash(mtext);
+    manifest = JSON.parse(mtext);
+    charIndex = buildCharIndex(manifest);
+    if (resolveReady) resolveReady();
     setProgress(0.3, 'Đã tải manifest.');
-    $('#cChars').textContent = manifest.counts.characters;
-    $('#cMeshes').textContent = manifest.counts.meshes;
-    $('#cMats').textContent = manifest.counts.materials;
-    $('#cTexs').textContent = manifest.counts.textures;
-    $('#cAnims').textContent = manifest.counts.animations;
-    $('#subtitle').textContent = `${manifest.counts.characters} nhân vật · ${manifest.counts.meshes} mesh (${fmt(manifest.counts.totalVerts)} đỉnh) · ${manifest.counts.materials} material · ${manifest.counts.textures} texture · ${manifest.counts.animations} animation — từ Assetstanthoiminhnghuyet.rar`;
+    updateHeaderCounts();
     renderList();
     setProgress(1, 'Xong.');
     setTimeout(() => setProgress(0, ''), 600);
@@ -472,6 +735,7 @@ renderer.setAnimationLoop(() => {
       selectChar(c);
     }
   } catch (err) {
+    if (resolveReady) resolveReady(); // để char-ui.js vẫn gắn nút/kéo-thả (nó tự guard khi chưa có manifest)
     setProgress(0, '');
     setStatus('❌ Không tải được dữ liệu: ' + err.message);
     $('#dBody').innerHTML = '<p>Không tải được <code>data/manifest.json</code>. Hãy mở trang qua GitHub Pages (sau khi đẩy lên repo) hoặc chạy máy chủ local trong thư mục chứa tanthoi.html.</p><p>' + esc(err.message) + '</p>';
